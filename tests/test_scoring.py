@@ -85,3 +85,40 @@ def test_posting_status_429_is_unknown():
 
 def test_posting_status_none_is_unknown():
     assert posting_status(None, None) == "unknown"
+
+
+# --- fit signals (body-content fit) -----------------------------------------
+import re
+from dataclasses import replace
+
+
+def _with_fit(signals, cap):
+    w = dict(CFG.weights)
+    w["fit_signals"] = [(re.compile(p, re.I), pts) for p, pts in signals]
+    w["fit_cap"] = cap
+    return replace(CFG, weights=w)
+
+
+def test_no_fit_signals_configured_scores_unchanged():
+    row = make_row(title="Data Platform Engineer", description="We build MCP servers.")
+    assert score(row, TODAY, CFG) == 68
+
+
+def test_each_matching_fit_signal_adds_its_points_once():
+    cfg = _with_fit([(r"\bmcp\b", 6), (r"evals?\b", 5), (r"gong", 4)], cap=40)
+    row = make_row(title="Data Platform Engineer",
+                   description="MCP servers, more MCP, and evals. No call tools.")
+    assert score(row, TODAY, cfg) == 68 + 6 + 5
+
+
+def test_fit_points_are_capped():
+    cfg = _with_fit([(r"\bmcp\b", 6), (r"evals?\b", 5), (r"gong", 4)], cap=8)
+    row = make_row(title="Data Platform Engineer", description="MCP, evals, Gong")
+    assert score(row, TODAY, cfg) == 68 + 8
+
+
+def test_fit_hits_lists_matched_signal_patterns():
+    from engine.radar.rules_engine import fit_hits
+    cfg = _with_fit([(r"\bmcp\b", 6), (r"gong", 4)], cap=40)
+    row = make_row(title="x", description="Gong data into MCP tools")
+    assert fit_hits(row, cfg) == [r"\bmcp\b", "gong"]
