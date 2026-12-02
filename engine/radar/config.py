@@ -260,6 +260,17 @@ def load_config(config_dir: Path) -> Config:
         "default_title_pts": _require_int(weights_raw, "default_title_pts", "weights.yaml"),
     }
 
+    # Optional body-content fit signals (absent means title-only scoring, as before).
+    fit_signals = []
+    for idx, sig in enumerate(weights_raw.get("fit_signals") or []):
+        pattern_raw = _require(sig, "pattern", f"weights.yaml fit_signals #{idx}")
+        points = _require_int(sig, "points", f"weights.yaml fit_signals {pattern_raw!r}")
+        fit_signals.append((_compile(pattern_raw, f"weights.yaml fit_signals {pattern_raw!r}"), points))
+    if fit_signals:
+        weights["fit_signals"] = fit_signals
+        weights["fit_cap"] = (_require_int(weights_raw, "fit_cap", "weights.yaml")
+                              if "fit_cap" in weights_raw else sum(p for _, p in fit_signals))
+
     # --- settings.yaml ---
     base = config_dir.parent
     output_dir = (base / _require(settings_raw, "output_dir", "settings.yaml")).resolve()

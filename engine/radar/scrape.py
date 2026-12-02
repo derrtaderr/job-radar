@@ -81,13 +81,71 @@ def _normalize_frame_rows(frames) -> list:
     return rows
 
 
-def scrape(cfg) -> list:
-    """Run every configured query against JobSpy and hand back one flat,
-    normalized list of JobSpy-shaped row dicts.
+_REMOTE_WORDS = re.compile(r"\bremote\b|work from home|\bwfh\b", re.I)
 
-    A query that raises (rate limit, bot wall, transient network error) is
-    reported and skipped — one bad query must not sink the rest of the run.
+
+def enrich_eligible(rows, cfg, seen, fetch, pause, max_consecutive_failures=5) -> list:
+    """Fetch a full description only for rows that can actually be queued.
+
+    The search list is cheap; each job page is one more LinkedIn request, and
+    fetching every result tripped LinkedIn's 429 throttling (2026-11-28 to 12-01:
+    runs crawled for an hour in retry backoff and looked hung). So a row gets a
+    detail fetch only if it is new (not in `seen`), passes the title filter, and
+    its company is not excluded. Everything else passes through untouched; the
+    pipeline drops it exactly as before.
+
+    An eligible row whose fetch fails is held back rather than queued without a
+    body: every kill rule reads the body, so a bodyless row would dodge them all,
+    and the pipeline would record it as seen and never look again. Held back, it
+    gets another chance on the next run's window. After `max_consecutive_failures`
+    failures in a row the remaining fetches are skipped, loudly.
     """
+    from engine.radar.pipeline import excluded
+    from engine.radar.rules_engine import title_passes
+
+    out, fetched_ids = [], set()
+    held = skipped = failures_in_a_row = fetched_ok = 0
+    throttled = False
+    for r in rows:
+        rid = r.get("id")
+        if rid in fetched_ids:
+            continue                       # same posting from two queries
+        eligible = (rid and rid not in seen and title_passes(r.get("title"), cfg)
+                    and not excluded(r.get("company"), cfg.exclusions))
+        if not eligible:
+            out.append(r)
+            continue
+        fetched_ids.add(rid)
+        if throttled:
+            skipped += 1
+            continue
+        details = fetch(rid) or {}
+        desc = details.get("description")
+        if not desc:
+            held += 1
+            failures_in_a_row += 1
+            if failures_in_a_row >= max_consecutive_failures:
+                throttled = True
+            continue
+        failures_in_a_row = 0
+        fetched_ok += 1
+        desc = unescape_markdown(desc)
+        r = dict(r, description=desc,
+                 is_remote=bool(r.get("is_remote")) or bool(_REMOTE_WORDS.search(desc)))
+        out.append(r)
+        pause()
+    print(f"radar: fetched {fetched_ok} job descriptions "
+          f"({held} failed, held for next run; {skipped} skipped)")
+    if throttled:
+        print(f"radar: THROTTLED — {max_consecutive_failures} description fetches failed "
+              f"in a row; stopped early. {held + skipped} postings held for the next run.")
+    return out
+
+
+def _list_rows(cfg) -> list:
+    """The cheap pass: every configured query against JobSpy, search list only,
+    no job pages. A query that raises (rate limit, bot wall, transient network
+    error) is reported and skipped — one bad query must not sink the rest."""
     import jobspy
 
     frames = []
@@ -99,11 +157,45 @@ def scrape(cfg) -> list:
                 location=cfg.search_location,
                 results_wanted=cfg.results_per_query,
                 hours_old=cfg.hours_old,
-                linkedin_fetch_description=True,
+                linkedin_fetch_description=False,
             ))
         except Exception as e:
             print(f"  query '{term}' failed: {e}")
     return _normalize_frame_rows(frames)
+
+
+def _linkedin_fetch():
+    """A one-posting description fetcher built on JobSpy's LinkedIn job-page
+    parser, so the HTML-to-markdown conversion matches what the engine has
+    always received."""
+    from types import SimpleNamespace
+
+    from jobspy.linkedin import LinkedIn
+    from jobspy.model import DescriptionFormat
+
+    li = LinkedIn()
+    li.scraper_input = SimpleNamespace(description_format=DescriptionFormat.MARKDOWN)
+
+    def fetch(rid):
+        try:
+            return li._get_job_details(str(rid).removeprefix("li-"))
+        except Exception as e:
+            print(f"  description fetch {rid} failed: {e}")
+            return {}
+    return fetch
+
+
+def scrape(cfg) -> list:
+    """Search lists first, then descriptions only for rows that can be queued."""
+    import random
+    import time
+
+    from engine.radar.state import load_state
+
+    rows = _list_rows(cfg)
+    return enrich_eligible(rows, cfg, seen=load_state(cfg.state_file),
+                           fetch=_linkedin_fetch(),
+                           pause=lambda: time.sleep(random.uniform(1.5, 3.5)))
 
 
 def http_fetch(url, timeout=15):

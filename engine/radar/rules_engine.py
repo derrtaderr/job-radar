@@ -521,7 +521,23 @@ def score(row: dict, today: "datetime.date", cfg) -> int:
     # that ordering away to make a number look tidier.
     pts -= seniority_penalty(row, cfg)
 
+    # Body-content fit: what the job actually does, not what it is called.
+    # Each configured signal counts once; the total is capped so a keyword-dense
+    # posting cannot outrank everything on vocabulary alone.
+    signals = cfg.weights.get("fit_signals") or []
+    if signals:
+        text = str(row.get("description") or "")
+        fit = sum(p for pattern, p in signals if pattern.search(text))
+        pts += min(fit, cfg.weights.get("fit_cap", fit))
+
     return pts
+
+
+def fit_hits(row: dict, cfg) -> list:
+    """The fit-signal patterns a posting's body matched, in config order."""
+    text = str(row.get("description") or "")
+    return [pattern.pattern for pattern, _ in (cfg.weights.get("fit_signals") or [])
+            if pattern.search(text)]
 
 
 _CLOSED_PHRASE = re.compile(r"no longer accepting applications", re.I)
