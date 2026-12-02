@@ -71,13 +71,15 @@ def test_collects_rows_from_multiple_frames_in_order():
 # --- scrape() imports without JobSpy present --------------------------------
 
 def test_module_imports_without_jobspy_installed():
-    # jobspy is imported inside scrape(), never at module scope, so a caller
+    # jobspy is imported inside functions, never at module scope, so a caller
     # that never runs a real scrape (every test, --dry-run, --check) never
     # needs the dependency on the path at all.
     import inspect
 
     source = inspect.getsource(scrape_mod)
-    assert "import jobspy" not in source.split("def scrape(")[0]
+    module_level = [ln for ln in source.splitlines()
+                    if ln.startswith(("import jobspy", "from jobspy"))]
+    assert module_level == []
 
 
 # --- http_fetch ---------------------------------------------------------
@@ -175,14 +177,14 @@ def test_scrape_calls_jobspy_once_per_query_and_normalizes_rows(monkeypatch):
     monkeypatch.setitem(scrape_mod.sys.modules, "jobspy", fake_jobspy)
 
     cfg = _FakeConfig(queries=["Data Engineer", "Analytics Engineer"])
-    rows = scrape_mod.scrape(cfg)
+    rows = scrape_mod._list_rows(cfg)
 
     assert [c["search_term"] for c in calls] == ["Data Engineer", "Analytics Engineer"]
     assert calls[0]["site_name"] == ("linkedin",)
     assert calls[0]["location"] == "United States"
     assert calls[0]["results_wanted"] == 25
     assert calls[0]["hours_old"] == 336
-    assert calls[0]["linkedin_fetch_description"] is True
+    assert calls[0]["linkedin_fetch_description"] is False   # descriptions come later, survivors only
     assert rows == [{"id": "Data Engineer", "date_posted": None},
                      {"id": "Analytics Engineer", "date_posted": None}]
 
@@ -197,7 +199,7 @@ def test_scrape_continues_past_a_failed_query(monkeypatch, capsys):
     monkeypatch.setitem(scrape_mod.sys.modules, "jobspy", fake_jobspy)
 
     cfg = _FakeConfig(queries=["Data Engineer", "Analytics Engineer"])
-    rows = scrape_mod.scrape(cfg)
+    rows = scrape_mod._list_rows(cfg)
 
     out = capsys.readouterr().out
     assert "query 'Data Engineer' failed: rate limited" in out
@@ -259,3 +261,60 @@ def test_only_the_description_is_unescaped():
     rows = scrape_mod._normalize_frame_rows([frame])
     assert rows[0]["title"] == r"Data Engineer \- Remote"
     assert rows[0]["description"] == "on-site"
+
+
+# --- enrich_eligible: descriptions fetched only for rows that can be queued ---
+from pathlib import Path
+from engine.radar.config import load_config
+
+_CFG = load_config(Path(__file__).parent.parent / "config.example")
+
+
+def _li(jid, title, company="Northwind"):
+    return {"id": jid, "title": title, "company": company, "description": None,
+            "is_remote": False, "location": "Denver, CO", "job_url": f"https://x/{jid}"}
+
+
+def test_fetches_only_new_rows_that_pass_the_title_filter():
+    rows = [_li("li-1", "Data Platform Engineer"),       # eligible
+            _li("li-2", "Data Platform Engineer"),       # already seen
+            _li("li-3", "Barista")]                       # fails title filter
+    fetched = []
+    def fetch(jid):
+        fetched.append(jid)
+        return {"description": "Fully remote role."}
+    out = scrape_mod.enrich_eligible(rows, _CFG, seen={"li-2": "2026-11-30"},
+                                     fetch=fetch, pause=lambda: None)
+    assert fetched == ["li-1"]
+    by_id = {r["id"]: r for r in out}
+    assert by_id["li-1"]["description"] == "Fully remote role."
+    assert by_id["li-1"]["is_remote"] is True           # recomputed from the body
+    assert set(by_id) == {"li-1", "li-2", "li-3"}       # ineligible rows pass through
+
+
+def test_duplicate_ids_across_queries_are_fetched_once():
+    rows = [_li("li-1", "Data Platform Engineer"), _li("li-1", "Data Platform Engineer")]
+    fetched = []
+    out = scrape_mod.enrich_eligible(rows, _CFG, seen={}, pause=lambda: None,
+                                     fetch=lambda j: fetched.append(j) or {"description": "x"})
+    assert fetched == ["li-1"]
+    assert len(out) == 1
+
+
+def test_a_row_whose_fetch_failed_is_held_back_for_the_next_run():
+    rows = [_li("li-1", "Data Platform Engineer"), _li("li-2", "Data Platform Engineer")]
+    out = scrape_mod.enrich_eligible(
+        rows, _CFG, seen={}, pause=lambda: None,
+        fetch=lambda j: {} if j == "li-1" else {"description": "body"})
+    assert [r["id"] for r in out] == ["li-2"]
+
+
+def test_stops_fetching_after_consecutive_failures_and_says_so(capsys):
+    rows = [_li(f"li-{i}", "Data Platform Engineer") for i in range(10)]
+    calls = []
+    out = scrape_mod.enrich_eligible(rows, _CFG, seen={}, pause=lambda: None,
+                                     fetch=lambda j: calls.append(j) or {},
+                                     max_consecutive_failures=3)
+    assert len(calls) == 3
+    assert out == []
+    assert "THROTTLED" in capsys.readouterr().out
